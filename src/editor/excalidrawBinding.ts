@@ -42,6 +42,8 @@ export class ExcalidrawBinding {
 	private manifestManager: ManifestManager | null = null;
 	private isPointerDown = false;
 	private hasPendingRemote = false;
+	private isSettling = false;
+	private settlingTimer: number | null = null;
 
 	constructor(
 		private readonly app: App,
@@ -146,18 +148,23 @@ export class ExcalidrawBinding {
 				activeAPI.updateScene({ elements: visibleElements, commitToHistory: false });
 				for (const el of reconciled) {
 					if (el.id !== activeId) {
-						if (el.isDeleted) {
-							this.lastBroadcastFingerprints.delete(el.id);
-						} else {
-							this.lastBroadcastFingerprints.set(el.id, getElementFingerprint(el));
-						}
+						this.lastBroadcastFingerprints.set(el.id, getElementFingerprint(el));
 						this.lastElementVersions.set(el.id, typeof el.version === 'number' ? el.version : 1);
 					}
 				}
+				this.scheduleSaveToDisk();
 			} finally {
 				this.isApplyingRemote = false;
 			}
 		}
+
+		// Grace period (600ms) after view activation during which missing elements are not treated as deletions
+		this.isSettling = true;
+		if (this.settlingTimer !== null) window.clearTimeout(this.settlingTimer);
+		this.settlingTimer = window.setTimeout(() => {
+			this.isSettling = false;
+			this.settlingTimer = null;
+		}, 600);
 
 		// Listen to remote changes in Yjs elements map
 		this.yElementsObserver = (_event, transaction) => {
@@ -261,11 +268,7 @@ export class ExcalidrawBinding {
 			activeAPI.updateScene({ elements: visibleElements, commitToHistory: false });
 			for (const el of reconciled) {
 				if (!activeLocalIds.has(el.id)) {
-					if (el.isDeleted) {
-						this.lastBroadcastFingerprints.delete(el.id);
-					} else {
-						this.lastBroadcastFingerprints.set(el.id, getElementFingerprint(el));
-					}
+					this.lastBroadcastFingerprints.set(el.id, getElementFingerprint(el));
 					this.lastElementVersions.set(el.id, typeof el.version === 'number' ? el.version : 1);
 				}
 			}
@@ -291,59 +294,87 @@ export class ExcalidrawBinding {
 			excalidrawAPI.getSceneElements?.() ??
 			[]).slice();
 
+		const appState = excalidrawAPI.getAppState?.();
+		const newElement = (appState as { newElement?: ExcalidrawElementStub })?.newElement;
+		const activeDrawingId = newElement?.id;
+
 		// Include active newElement (stroke being drawn) so it is broadcast in real time
-		if (this.isPointerDown) {
-			const appState = excalidrawAPI.getAppState?.();
-			const newElement = (appState as { newElement?: ExcalidrawElementStub })?.newElement;
-			if (newElement && newElement.id && !elements.some((e) => e.id === newElement.id)) {
+		if (this.isPointerDown && newElement && activeDrawingId) {
+			if (!elements.some((e) => e.id === activeDrawingId)) {
 				elements.push(newElement);
 			}
 		}
 
-		if (elements.length === 0 && this.lastBroadcastFingerprints.size === 0) return;
+		// SAFETY GUARD: If elements array is completely empty while yElements has elements:
+		// The canvas is loading asynchronously or resetting—NEVER treat this as a mass deletion of all elements!
+		if (elements.length === 0) {
+			if (yElements.size > 0 && !this.isSettling) {
+				this.applyRemoteUpdate(excalidrawAPI, yElements);
+			}
+			return;
+		}
 
-		const currentIds = new Set<string>();
 		const localElementMap = new Map<string, ExcalidrawElementStub>();
 		const changed: ExcalidrawElementStub[] = [];
 		const deletedIds: string[] = [];
 
 		for (const el of elements) {
-			currentIds.add(el.id);
 			localElementMap.set(el.id, el);
 
-			if (el.isDeleted) {
-				const yRaw = yElements.get(el.id);
-				let yIsDeleted = false;
-				if (yRaw) {
-					try {
-						const parsed = JSON.parse(yRaw) as { isDeleted?: boolean };
-						yIsDeleted = !!parsed.isDeleted;
-					} catch {
-						// Ignore JSON parse error
-					}
+			const yRaw = yElements.get(el.id);
+			let yIsDeleted = false;
+			let yVer = 0;
+			if (yRaw) {
+				try {
+					const parsed = JSON.parse(yRaw) as { isDeleted?: boolean; version?: number };
+					yIsDeleted = !!parsed.isDeleted;
+					if (typeof parsed.version === 'number') yVer = parsed.version;
+				} catch {
+					// Ignore parse error
 				}
-				if (this.lastBroadcastFingerprints.has(el.id) || (yRaw && !yIsDeleted)) {
-					this.lastBroadcastFingerprints.delete(el.id);
+			}
+
+			if (el.isDeleted) {
+				// Local element is marked deleted (Eraser, Delete key, Backspace, Cut).
+				// If Yjs does not yet know it is deleted, broadcast the deletion tombstone.
+				if (!yIsDeleted) {
 					deletedIds.push(el.id);
 				}
+				const fp = getElementFingerprint(el);
+				this.lastBroadcastFingerprints.set(el.id, fp);
+				continue;
+			}
+
+			// If Yjs already marked this element as deleted remotely:
+			// Unless the local user genuinely un-deleted it via Undo (which increments el.version beyond yVer),
+			// do NOT resurrect this element or broadcast it as a change!
+			const localVer = typeof el.version === 'number' ? el.version : 0;
+			if (yIsDeleted && localVer <= yVer) {
+				// Stale local element lagging behind remote deletion; ignore it
 				continue;
 			}
 
 			const fp = getElementFingerprint(el);
-			if (this.lastBroadcastFingerprints.get(el.id) !== fp) {
-				this.lastBroadcastFingerprints.set(el.id, fp);
-				changed.push(el);
-			}
-		}
+			const lastFp = this.lastBroadcastFingerprints.get(el.id);
+			if (lastFp !== fp) {
+				const lastVer = this.lastElementVersions.get(el.id);
+				const isActivelyDrawing = Boolean(this.isPointerDown && activeDrawingId === el.id);
+				const isNewLocalElement = lastVer === undefined && yRaw === undefined;
+				const isLocallyMutated = localVer > (lastVer ?? yVer);
 
-		for (const id of this.lastBroadcastFingerprints.keys()) {
-			if (!currentIds.has(id)) {
-				this.lastBroadcastFingerprints.delete(id);
-				deletedIds.push(id);
+				if (isActivelyDrawing || isNewLocalElement || isLocallyMutated) {
+					this.lastBroadcastFingerprints.set(el.id, fp);
+					changed.push(el);
+				} else {
+					// Normalization, remote update, or rounding adjustment without user edit;
+					// update fingerprint silently without broadcasting an echo
+					this.lastBroadcastFingerprints.set(el.id, fp);
+				}
 			}
 		}
 
 		if (changed.length > 0 || deletedIds.length > 0) {
+			this.scheduleSaveToDisk();
 			ydoc.transact(() => {
 				for (const el of changed) {
 					const lastVer = this.lastElementVersions.get(el.id) ?? (typeof el.version === 'number' ? el.version : 1);
@@ -372,7 +403,6 @@ export class ExcalidrawBinding {
 					const newVer = Math.max(yVer, localVer, trackedVer) + 1;
 
 					this.lastElementVersions.set(id, newVer);
-					this.lastBroadcastFingerprints.delete(id);
 
 					const deletedStub: ExcalidrawElementStub = {
 						...base,
@@ -383,6 +413,7 @@ export class ExcalidrawBinding {
 						versionNonce: Math.floor(Math.random() * 1000000),
 						updated: Date.now(),
 					};
+					this.lastBroadcastFingerprints.set(id, getElementFingerprint(deletedStub));
 					yElements.set(id, JSON.stringify(deletedStub));
 				}
 			}, 'local');
@@ -402,10 +433,17 @@ export class ExcalidrawBinding {
 	private async flushExcalidrawDiskContent(targetPath?: string, targetView?: unknown): Promise<void> {
 		const path = targetPath ?? this.currentPath;
 		if (!path) return;
-		const view = (targetView ?? this.currentView) as { save?: (prompt?: boolean) => Promise<void>; file?: TFile };
+		const view = (targetView ?? this.currentView) as {
+			save?: (preventReload?: boolean, forceSave?: boolean, ignoreEditingSelf?: boolean) => Promise<void>;
+			setDirty?: () => void;
+			file?: TFile;
+		};
 		if (typeof view?.save === 'function') {
 			try {
-				await view.save(false);
+				if (typeof view.setDirty === 'function') {
+					view.setDirty();
+				}
+				await view.save(true, true, true);
 			} catch {
 				// Ignore save error
 			}
@@ -414,8 +452,9 @@ export class ExcalidrawBinding {
 		if (file) {
 			try {
 				const content = normalizeLineEndings(await this.app.vault.read(file));
+				if (!content || content.trim().length === 0) return;
 				const docHandle = this.sync.getDoc(path);
-				if (docHandle && content && docHandle.text.toString() !== content) {
+				if (docHandle && docHandle.text.toString() !== content) {
 					applyMinimalYTextUpdate(docHandle.doc, docHandle.text, content);
 				}
 				if (this.manifestManager) {
@@ -428,6 +467,12 @@ export class ExcalidrawBinding {
 	}
 
 	unbind(skipFlush = false): void {
+		if (this.settlingTimer !== null) {
+			window.clearTimeout(this.settlingTimer);
+			this.settlingTimer = null;
+		}
+		this.isSettling = false;
+
 		if (this.syncIntervalTimer !== null) {
 			window.clearInterval(this.syncIntervalTimer);
 			this.syncIntervalTimer = null;

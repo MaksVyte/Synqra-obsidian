@@ -38,6 +38,7 @@ export class FileOpsManager {
 	private sendQueues = new Map<string, Promise<void>>();
 	private isApplyingRemoteOp = false;
 	private chunkGcTimer: number | null = null;
+	private isPurgingLocalUnmatched = false;
 
 	constructor(
 		private readonly app: App,
@@ -52,6 +53,14 @@ export class FileOpsManager {
 				}
 			}
 		}, 60_000);
+	}
+
+	setPurgingLocalUnmatched(val: boolean): void {
+		this.isPurgingLocalUnmatched = val;
+	}
+
+	getPurgingLocalUnmatched(): boolean {
+		return this.isPurgingLocalUnmatched;
 	}
 
 	private editorBinding?: { getCurrentPath: () => string | null; unbind: () => void };
@@ -349,6 +358,7 @@ export class FileOpsManager {
 	}
 
 	async onFileCreate(file: TFile | { path: string }) {
+		if (this.isPurgingLocalUnmatched) return;
 		const localPath = normalizePath(file.path);
 		if (this.isPathMuted(localPath) || !this.sendOp) return;
 		const wirePath = toCanonicalPath(localPath);
@@ -383,6 +393,7 @@ export class FileOpsManager {
 	}
 
 	async onFileModify(file: TFile) {
+		if (this.isPurgingLocalUnmatched) return;
 		const localPath = normalizePath(file.path);
 		if (this.isPathMuted(localPath) || !this.sendOp) return;
 		const binary = !isTextFile(file.path);
@@ -407,6 +418,7 @@ export class FileOpsManager {
 	}
 
 	onFileDelete(path: string, force = false) {
+		if (this.isPurgingLocalUnmatched) return;
 		const localPath = normalizePath(path);
 		if (!force && this.isPathMuted(localPath)) return;
 		if (!this.sendOp) return;
@@ -415,6 +427,7 @@ export class FileOpsManager {
 	}
 
 	onFileRename(oldPath: string, newPath: string) {
+		if (this.isPurgingLocalUnmatched) return;
 		const localOld = normalizePath(oldPath);
 		const localNew = normalizePath(newPath);
 		if (this.isPathMuted(localOld) || this.isPathMuted(localNew) || !this.sendOp) return;

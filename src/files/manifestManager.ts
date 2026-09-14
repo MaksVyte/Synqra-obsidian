@@ -6,6 +6,7 @@ import {
 	VAULT_EVENT_SETTLE_MS,
 	ensureFolder,
 	getFileByPath,
+	isExcalidrawFile,
 	isTextFile,
 	normalizeLineEndings,
 	normalizePath,
@@ -33,12 +34,21 @@ export class ManifestManager {
 	private docHandle: DocHandle | null = null;
 	private manifest: Y.Map<FileEntry> | null = null;
 	private observer: ((events: Y.YMapEvent<FileEntry>) => void) | null = null;
+	private isPurging = false;
 
 	constructor(
 		private readonly vault: Vault,
 		private readonly exclusionManager: ExclusionManager,
 		private readonly fileManager?: FileManager,
 	) {}
+
+	setPurging(val: boolean): void {
+		this.isPurging = val;
+	}
+
+	isPurgingLocalUnmatched(): boolean {
+		return this.isPurging;
+	}
 
 	setFileOpsManager(fileOpsManager: FileOpsManager): void {
 		this.fileOpsManager = fileOpsManager;
@@ -102,14 +112,6 @@ export class ManifestManager {
 				if (existing && existing.hash === fileEntry.hash) continue;
 				this.manifest?.set(filePath, fileEntry);
 			}
-
-			if (this.manifest) {
-				for (const key of Array.from(this.manifest.keys())) {
-					if (!entries.has(key) && this.isSharedPath(key)) {
-						this.manifest.delete(key);
-					}
-				}
-			}
 		});
 	}
 
@@ -123,86 +125,93 @@ export class ManifestManager {
 		unmute?: (path: string) => void,
 	): Promise<number> {
 		if (!this.manifest || this.manifest.size === 0) return 0;
-		const entries = new Set(this.manifest.keys());
-		const entriesList = Array.from(entries);
-		const folderHasManifestFiles = (canonicalFolder: string) => {
-			const folderPrefix = canonicalFolder.endsWith('/') ? canonicalFolder : canonicalFolder + '/';
-			return entriesList.some((e) => e.startsWith(folderPrefix));
-		};
-		let purged = 0;
+		this.isPurging = true;
+		try {
+			const entries = new Set(this.manifest.keys());
+			const entriesList = Array.from(entries);
+			const folderHasManifestFiles = (canonicalFolder: string) => {
+				const folderPrefix = canonicalFolder.endsWith('/') ? canonicalFolder : canonicalFolder + '/';
+				return entriesList.some((e) => e.startsWith(folderPrefix));
+			};
+			let purged = 0;
 
-		const allLocal = this.vault.getAllLoadedFiles();
+			const allLocal = this.vault.getAllLoadedFiles();
 
-		// Detach all workspace leaves for any unmatched files/folders first
-		if (workspace) {
+			// Detach all workspace leaves for any unmatched files/folders first
+			if (workspace) {
+				for (const item of allLocal) {
+					if (!item.path || item.path === '/') continue;
+					if (!this.isSharedPath(item.path)) continue;
+					const canonical = toCanonicalPath(normalizePath(item.path));
+					if (!entries.has(canonical)) {
+						if (item instanceof TFolder && folderHasManifestFiles(canonical)) {
+							continue;
+						}
+						const prefix = item.path.endsWith('/') ? item.path : item.path + '/';
+						workspace.iterateAllLeaves((leaf) => {
+							const view = leaf.view as { file?: { path: string } };
+							const p = view?.file?.path;
+							if (p && (p === item.path || p.startsWith(prefix))) {
+								leaf.detach();
+							}
+						});
+					}
+				}
+			}
+
+			// Separate files and folders to delete files first
+			const filesToPurge: TFile[] = [];
+			const foldersToPurge: TFolder[] = [];
+
 			for (const item of allLocal) {
 				if (!item.path || item.path === '/') continue;
 				if (!this.isSharedPath(item.path)) continue;
 				const canonical = toCanonicalPath(normalizePath(item.path));
 				if (!entries.has(canonical)) {
-					if (item instanceof TFolder && folderHasManifestFiles(canonical)) {
-						continue;
-					}
-					const prefix = item.path.endsWith('/') ? item.path : item.path + '/';
-					workspace.iterateAllLeaves((leaf) => {
-						const view = leaf.view as { file?: { path: string } };
-						const p = view?.file?.path;
-						if (p && (p === item.path || p.startsWith(prefix))) {
-							leaf.detach();
+					if (item instanceof TFolder) {
+						if (!folderHasManifestFiles(canonical)) {
+							foldersToPurge.push(item);
 						}
-					});
-				}
-			}
-		}
-
-		// Separate files and folders to delete files first
-		const filesToPurge: TFile[] = [];
-		const foldersToPurge: TFolder[] = [];
-
-		for (const item of allLocal) {
-			if (!item.path || item.path === '/') continue;
-			if (!this.isSharedPath(item.path)) continue;
-			const canonical = toCanonicalPath(normalizePath(item.path));
-			if (!entries.has(canonical)) {
-				if (item instanceof TFolder) {
-					if (!folderHasManifestFiles(canonical)) {
-						foldersToPurge.push(item);
+					} else if (item instanceof TFile) {
+						filesToPurge.push(item);
 					}
-				} else if (item instanceof TFile) {
-					filesToPurge.push(item);
 				}
 			}
-		}
 
-		for (const item of filesToPurge) {
-			mute?.(item.path);
-			try {
-				if (this.fileManager) {
-					await this.fileManager.trashFile(item);
+			for (const item of filesToPurge) {
+				mute?.(item.path);
+				try {
+					if (this.fileManager) {
+						await this.fileManager.trashFile(item);
+					}
+					purged++;
+				} catch {
+					// Ignore file delete error if already removed
+				} finally {
+					if (unmute) window.setTimeout(() => unmute(item.path), VAULT_EVENT_SETTLE_MS * 4);
 				}
-				purged++;
-			} catch {
-				// Ignore file delete error if already removed
-			} finally {
-				if (unmute) window.setTimeout(() => unmute(item.path), VAULT_EVENT_SETTLE_MS * 2);
 			}
-		}
 
-		for (const item of foldersToPurge) {
-			mute?.(item.path);
-			try {
-				if (this.fileManager) {
-					await this.fileManager.trashFile(item);
+			for (const item of foldersToPurge) {
+				mute?.(item.path);
+				try {
+					if (this.fileManager) {
+						await this.fileManager.trashFile(item);
+					}
+					purged++;
+				} catch {
+					// Ignore folder delete error if already removed
+				} finally {
+					if (unmute) window.setTimeout(() => unmute(item.path), VAULT_EVENT_SETTLE_MS * 4);
 				}
-				purged++;
-			} catch {
-				// Ignore folder delete error if already removed
-			} finally {
-				if (unmute) window.setTimeout(() => unmute(item.path), VAULT_EVENT_SETTLE_MS * 2);
 			}
-		}
 
-		return purged;
+			return purged;
+		} finally {
+			window.setTimeout(() => {
+				this.isPurging = false;
+			}, VAULT_EVENT_SETTLE_MS * 4);
+		}
 	}
 
 	async downloadBinaryFile(
@@ -307,7 +316,27 @@ export class ManifestManager {
 
 			try {
 				await this.syncManager.waitForSync(path);
-				const content = tempHandle.text.toString();
+				let content = tempHandle.text.toString();
+				const isExcal = isExcalidrawFile(path);
+
+				if (isExcal) {
+					// Excalidraw element data is stored in Y.Map 'excalidraw_elements',
+					// so tempHandle.text may be empty if not yet serialized to text.
+					// NEVER overwrite an existing local Excalidraw file with empty content!
+					if (content.length === 0) {
+						if (localFile) {
+							// Local file already exists with valid structure, preserve it so Excalidraw can parse it
+							continue;
+						} else {
+							// New Excalidraw drawing file: seed with valid minimal skeleton JSON/MD
+							// so Excalidraw never detects a corrupt 0-byte file or prompts for backup restore
+							content = path.toLowerCase().endsWith('.excalidraw')
+								? '{"type":"excalidraw","version":2,"source":"synqra","elements":[],"appState":{}}'
+								: '---\n\nexcalidraw-plugin: parsed\ntags: [excalidraw]\n\n---\n==Deletable Notice: This is an Excalidraw drawing==\n\n# Drawing\n```json\n{"type":"excalidraw","version":2,"source":"synqra","elements":[],"appState":{}}\n```\n%%\n';
+						}
+					}
+				}
+
 				const parentDir = diskPath.substring(0, diskPath.lastIndexOf('/'));
 				if (parentDir) await ensureFolder(this.vault, parentDir);
 
@@ -376,6 +405,7 @@ export class ManifestManager {
 	}
 
 	removeFile(path: string): void {
+		if (this.isPurging) return;
 		if (!this.manifest) return;
 		const canonical = toCanonicalPath(normalizePath(path));
 		const prefix = canonical + '/';

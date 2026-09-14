@@ -11,7 +11,7 @@ import { EditorBinding } from './editorBinding';
 import { ExcalidrawBinding } from './editor/excalidrawBinding';
 import { PresenceManager } from './session/presenceManager';
 import { registerVaultEvents } from './files/vaultEvents';
-import { isTextFile, toLocalPath } from './utils';
+import { VAULT_EVENT_SETTLE_MS, isTextFile, toLocalPath } from './utils';
 
 export default class CollabPlugin extends Plugin {
 	settings!: CollabSettings;
@@ -25,6 +25,7 @@ export default class CollabPlugin extends Plugin {
 	excalidrawBinding!: ExcalidrawBinding;
 	presenceManager!: PresenceManager;
 	public onStatusChange?: (status: ConnectionStatus) => void;
+	public isPurgingLocalUnmatched = false;
 
 	private statusBar: HTMLElement | null = null;
 	private currentStatus: ConnectionStatus = 'disconnected';
@@ -263,21 +264,32 @@ export default class CollabPlugin extends Plugin {
 				// Room has no manifest on server yet; publish local shared files to initialize room safely
 				await this.manifestManager.publishManifest();
 			} else {
-				const purgedCount = await this.manifestManager.purgeUnmatchedLocalFiles(
-					this.app.workspace,
-					(path: string) => this.fileOpsManager.mutePathEvents(path),
-					(path: string) => this.fileOpsManager.unmutePathEvents(path),
-				);
-				if (purgedCount > 0) {
-					new Notice(`[Synqra] Moved ${purgedCount} unmatched local file(s) to trash.`, 6000);
+				this.isPurgingLocalUnmatched = true;
+				this.fileOpsManager.setPurgingLocalUnmatched(true);
+				this.manifestManager.setPurging(true);
+				try {
+					const purgedCount = await this.manifestManager.purgeUnmatchedLocalFiles(
+						this.app.workspace,
+						(path: string) => this.fileOpsManager.mutePathEvents(path),
+						(path: string) => this.fileOpsManager.unmutePathEvents(path),
+					);
+					if (purgedCount > 0) {
+						new Notice(`[Synqra] Moved ${purgedCount} unmatched local file(s) to trash.`, 6000);
+					}
+					await this.manifestManager.syncFromManifest(
+						this.settings.serverUrl,
+						this.settings.roomId,
+						(path) => this.fileOpsManager.mutePathEvents(path),
+						(path) => this.fileOpsManager.unmutePathEvents(path),
+						this.settings.serverPassword,
+					);
+				} finally {
+					window.setTimeout(() => {
+						this.isPurgingLocalUnmatched = false;
+						this.fileOpsManager.setPurgingLocalUnmatched(false);
+						this.manifestManager.setPurging(false);
+					}, VAULT_EVENT_SETTLE_MS * 4);
 				}
-				await this.manifestManager.syncFromManifest(
-					this.settings.serverUrl,
-					this.settings.roomId,
-					(path) => this.fileOpsManager.mutePathEvents(path),
-					(path) => this.fileOpsManager.unmutePathEvents(path),
-					this.settings.serverPassword,
-				);
 			}
 			await this.backgroundSync.startAll();
 			this.onActiveFileChange();

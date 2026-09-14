@@ -161,6 +161,15 @@ export class EditorBinding {
 			}
 		}
 
+		// Ensure CodeMirror doc has LF line endings before configuring ySync
+		const rawDocText = view.state.doc.toString();
+		const normalizedCurrentDoc = normalizeLineEndings(rawDocText);
+		if (rawDocText !== normalizedCurrentDoc) {
+			view.dispatch({
+				changes: { from: 0, to: view.state.doc.length, insert: normalizedCurrentDoc },
+			});
+		}
+
 		const localContent = normalizeLineEndings(view.state.doc.toString());
 		const remoteContent = docHandle.text.toString();
 
@@ -190,9 +199,11 @@ export class EditorBinding {
 			});
 		} else {
 			// Remote content is empty (new document on server)
-			// Only seed initial content from local disk if this file actually has content on disk
+			// Only seed initial content from local disk if this file actually has content on disk and docHandle is still empty
 			if (localContent.length > 0 && diskContent === localContent) {
-				applyMinimalYTextUpdate(docHandle.doc, docHandle.text, localContent);
+				if (docHandle.text.toString().length === 0) {
+					applyMinimalYTextUpdate(docHandle.doc, docHandle.text, localContent);
+				}
 			}
 			view.dispatch({
 				effects: this.compartment.reconfigure(extensions),

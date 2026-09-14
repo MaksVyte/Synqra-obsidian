@@ -85,9 +85,12 @@ export class BackgroundSync {
 						// Server has authoritative content: overwrite disk
 						await this.writeToDisk(path, remoteContent);
 					} else if (localContent.length > 0) {
-						// New file locally and empty on server: initialize remote doc
-						applyMinimalYTextUpdate(docHandle.doc, docHandle.text, localContent);
-						this.lastWrittenContent.set(path, localContent);
+						// Only seed initial content if docHandle.text is still genuinely empty
+						// (prevents concurrent duplicate seeding when multiple peers connect)
+						if (docHandle.text.toString().length === 0) {
+							applyMinimalYTextUpdate(docHandle.doc, docHandle.text, localContent);
+							this.lastWrittenContent.set(path, localContent);
+						}
 					}
 				} else {
 					this.lastWrittenContent.set(path, localContent);
@@ -188,7 +191,7 @@ export class BackgroundSync {
 		const path = toCanonicalPath(normalizePath(rawPath));
 		if (isExcalidrawFile(path) || !this.manifestManager.hasFile(path)) return;
 		if (this.isRecentDiskWrite(path)) return;
-		if (path === this.collabBoundFile) return;
+		if (path === this.collabBoundFile || path === this.activeFile) return;
 
 		const docHandle = this.syncManager.getDoc(path);
 		if (!docHandle) return;

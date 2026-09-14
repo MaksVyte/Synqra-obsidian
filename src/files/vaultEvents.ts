@@ -24,7 +24,7 @@ export function registerVaultEvents(plugin: CollabPlugin): void {
 
 	plugin.registerEvent(
 		plugin.app.vault.on('create', (file: TAbstractFile) => {
-			if (!plugin.isConnected()) return;
+			if (!plugin.isConnected() || plugin.isPurgingLocalUnmatched) return;
 			const originalPath = file.path;
 			if (!plugin.manifestManager.isSharedPath(originalPath)) return;
 			if (renamedPaths.has(originalPath)) return;
@@ -61,7 +61,7 @@ export function registerVaultEvents(plugin: CollabPlugin): void {
 
 	plugin.registerEvent(
 		plugin.app.vault.on('delete', (file: TAbstractFile) => {
-			if (!plugin.isConnected()) return;
+			if (!plugin.isConnected() || plugin.isPurgingLocalUnmatched) return;
 			if (!plugin.manifestManager.isSharedPath(file.path)) return;
 			if (plugin.fileOpsManager.isPathMuted(file.path)) return;
 
@@ -129,18 +129,16 @@ export function registerVaultEvents(plugin: CollabPlugin): void {
 
 	plugin.registerEvent(
 		plugin.app.vault.on('rename', (file: TAbstractFile, oldPath: string) => {
-			if (!plugin.isConnected()) return;
+			if (!plugin.isConnected() || plugin.isPurgingLocalUnmatched) return;
 			if (plugin.fileOpsManager.isPathMuted(file.path) || plugin.fileOpsManager.isPathMuted(oldPath)) return;
 
 			const oldShared = plugin.manifestManager.isSharedPath(oldPath);
 			const newShared = plugin.manifestManager.isSharedPath(file.path);
 
-			if (!oldShared && !newShared) return;
-
 			// If moved from unshared/trash into shared vault: treat as create
 			if (!oldShared && newShared) {
+				void plugin.fileOpsManager.onFileCreate(file);
 				if (file instanceof TFile) {
-					void plugin.fileOpsManager.onFileCreate(file);
 					void (async () => {
 						try {
 							const content = isTextFile(file.path)
@@ -151,41 +149,46 @@ export function registerVaultEvents(plugin: CollabPlugin): void {
 							}
 							await plugin.manifestManager.updateFile(file, content);
 						} catch {
-							// Ignore read/update error on moved file
+							new Notice(`[Synqra] failed to sync moved-in file ${file.path}`);
 						}
 					})();
+				} else {
+					plugin.manifestManager.addFolder(file.path);
 				}
 				return;
 			}
 
 			// If moved from shared vault into unshared/trash: treat as delete
 			if (oldShared && !newShared) {
+				plugin.fileOpsManager.onFileDelete(oldPath);
 				plugin.backgroundSync.onFileRemoved(oldPath);
 				plugin.manifestManager.removeFile(oldPath);
-				plugin.fileOpsManager.onFileDelete(oldPath);
 				return;
 			}
 
-			// Both are shared paths: normal rename
+			// If between unshared paths: ignore
+			if (!oldShared && !newShared) return;
+
 			renamedPaths.add(oldPath);
+			plugin.fileOpsManager.onFileRename(oldPath, file.path);
+			void plugin.backgroundSync.onFileRenamed(oldPath, file.path);
+			plugin.manifestManager.renameFile(oldPath, file.path, plugin.syncManager);
 
-			const prev = (pendingRename ?? Promise.resolve()).catch(() => {});
-			const task = prev.then(async () => {
-				plugin.fileOpsManager.onFileRename(oldPath, file.path);
-				await plugin.backgroundSync.onFileRenamed(oldPath, file.path);
-				plugin.manifestManager.renameFile(oldPath, file.path, plugin.syncManager);
-
-				const activeFile = plugin.app.workspace.getActiveFile();
-				if (
-					activeFile &&
-					(activeFile.path === file.path ||
-						activeFile.path === oldPath ||
-						activeFile.path.startsWith(oldPath + '/') ||
-						activeFile.path.startsWith(file.path + '/'))
-				) {
-					plugin.onActiveFileChange();
+			const task = (async () => {
+				// Wait for any pending write queues on old path to finish before updating manifest
+				await new Promise((resolve) => window.setTimeout(resolve, 50));
+				if (file instanceof TFile) {
+					try {
+						const content = isTextFile(file.path)
+							? await plugin.app.vault.read(file)
+							: await plugin.app.vault.readBinary(file);
+						await plugin.manifestManager.updateFile(file, content);
+					} catch {
+						new Notice(`[Synqra] failed to update manifest after rename for ${file.path}`);
+					}
 				}
-			});
+			})();
+
 			pendingRename = task.finally(() => {
 				if (pendingRename === task) pendingRename = null;
 				renamedPaths.delete(oldPath);
@@ -195,7 +198,7 @@ export function registerVaultEvents(plugin: CollabPlugin): void {
 
 	plugin.registerEvent(
 		plugin.app.vault.on('modify', (file: TAbstractFile) => {
-			if (!plugin.isConnected()) return;
+			if (!plugin.isConnected() || plugin.isPurgingLocalUnmatched) return;
 			if (!(file instanceof TFile) || !plugin.manifestManager.isSharedPath(file.path)) return;
 			if (plugin.fileOpsManager.isPathMuted(file.path)) return;
 			if (!plugin.manifestManager.hasFile(file.path)) return;
